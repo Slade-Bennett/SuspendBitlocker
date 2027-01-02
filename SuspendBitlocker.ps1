@@ -1,636 +1,372 @@
 <#
 .SYNOPSIS
-    Suspends BitLocker protection on a specified computer or list of computers.
+    Suspends BitLocker on one or more Windows machines for a set number of reboots.
 
 .DESCRIPTION
-    This script suspends BitLocker protection for a specified number of reboots on target computer(s).
-    Requires administrative privileges to execute.
+    Checks that each machine can be reached, suspends BitLocker on its Windows drive
+    and confirms that it worked. Other BitLocker drives are left protected unless
+    -AllDrives is used, because Windows does not turn their protection back on by itself.
 
 .PARAMETER ComputerName
-    The hostname or IP address of the target computer. Defaults to local computer.
+    The machine to suspend BitLocker on. Defaults to this machine.
 
 .PARAMETER ComputerList
-    An array of computer names or a file path containing computer names (one per line).
+    Several machine names, or the path to a text file with one name per line.
 
 .PARAMETER RebootCount
-    The number of reboots to suspend BitLocker protection for. Defaults to 1.
+    Reboots before protection comes back on the Windows drive, 1 to 15. Defaults to 1.
+
+.PARAMETER AllDrives
+    Also suspends the other BitLocker drives. They stay suspended until you resume them.
 
 .PARAMETER DelaySeconds
-    Optional delay (in seconds) before suspending BitLocker. Useful for scheduled operations.
+    Waits this long before it starts, up to 24 hours.
 
 .PARAMETER EnableLogging
-    Enables detailed logging to file. Without this flag, only brief console messages are shown.
+    Writes a detailed log file.
 
 .PARAMETER LogPath
-    The path where the log file will be saved. Defaults to user's Documents folder.
+    Folder for the log file. It has to exist. Defaults to your Documents folder.
+
+.PARAMETER Help
+    Shows the help.
 
 .EXAMPLE
-    .\SuspendBitlocker.ps1 -ComputerName "WORKSTATION01" -RebootCount 2
-    Suspends BitLocker on WORKSTATION01 for 2 reboots.
+    .\SuspendBitlocker.ps1 -RebootCount 2
 
 .EXAMPLE
-    .\SuspendBitlocker.ps1 -RebootCount 3
-    Suspends BitLocker on the local computer for 3 reboots.
+    .\SuspendBitlocker.ps1 -ComputerList PC01,PC02 -RebootCount 1 -WhatIf
 
 .EXAMPLE
-    .\SuspendBitlocker.ps1 -ComputerList "PC01","PC02","PC03" -RebootCount 1
-    Suspends BitLocker on multiple computers for 1 reboot.
-
-.EXAMPLE
-    .\SuspendBitlocker.ps1 -ComputerList "C:\computers.txt" -RebootCount 2
-    Suspends BitLocker on all computers listed in the file for 2 reboots.
-
-.EXAMPLE
-    .\SuspendBitlocker.ps1 -ComputerName "SERVER01" -RebootCount 1 -DelaySeconds 300
-    Waits 5 minutes before suspending BitLocker on SERVER01.
+    .\SuspendBitlocker.ps1 -ComputerList C:\IT\computers.txt -EnableLogging
 
 .NOTES
-    Author: IT Administrator
-    Requires: PowerShell 4.0+, Administrative privileges, BitLocker enabled system, Windows OS
-    Compatible: Windows PowerShell 4.0, 5.0, 5.1 and PowerShell 7+ on Windows
+    Requires Windows, administrator rights on every machine and WinRM on remote ones.
 #>
 
-[CmdletBinding(DefaultParameterSetName='Single')]
+#Requires -Version 4.0
+
+[CmdletBinding(DefaultParameterSetName = 'Single', SupportsShouldProcess = $true)]
 param(
-    [Parameter(Mandatory=$false, ParameterSetName='Single')]
+    [Parameter(ParameterSetName = 'Single')]
     [string]$ComputerName = $env:COMPUTERNAME,
 
-    [Parameter(Mandatory=$true, ParameterSetName='Multiple')]
+    [Parameter(Mandatory = $true, ParameterSetName = 'Multiple')]
     [string[]]$ComputerList,
 
-    [Parameter(Mandatory=$false)]
-    [ValidateRange(1,15)]
+    [ValidateRange(1, 15)]
     [int]$RebootCount = 1,
 
-    [Parameter(Mandatory=$false)]
-    [ValidateRange(0,86400)]
+    [switch]$AllDrives,
+
+    [ValidateRange(0, 86400)]
     [int]$DelaySeconds = 0,
 
-    [Parameter(Mandatory=$false)]
     [switch]$EnableLogging,
 
-    [Parameter(Mandatory=$false)]
     [string]$LogPath = [Environment]::GetFolderPath('MyDocuments'),
 
-    [Parameter(Mandatory=$false)]
     [switch]$Help
 )
 
-# ============================================================================
-# Functions
-# ============================================================================
+#region Functions
 
 function Show-Help {
-    <#
-    .SYNOPSIS
-        Displays custom formatted help information for the script.
-    #>
-
     Write-Host ""
-    Write-Host "================================================================================" -ForegroundColor Cyan
-    Write-Host "  BitLocker Suspension Script" -ForegroundColor Cyan
-    Write-Host "================================================================================" -ForegroundColor Cyan
+    Write-Host "  SuspendBitlocker.ps1" -ForegroundColor Cyan
+    Write-Host "  Suspends BitLocker on one or more Windows machines for a set number of reboots" -ForegroundColor Gray
     Write-Host ""
-    Write-Host "DESCRIPTION:" -ForegroundColor Yellow
-    Write-Host "  Suspends BitLocker protection for a specified number of reboots on target"
-    Write-Host "  computer(s). Requires administrative privileges to execute."
+    Write-Host "  USAGE:" -ForegroundColor Yellow
+    Write-Host "    .\SuspendBitlocker.ps1 -RebootCount 1                               This machine"
+    Write-Host "    .\SuspendBitlocker.ps1 -ComputerName PC01                           One remote machine"
+    Write-Host "    .\SuspendBitlocker.ps1 -ComputerList PC01,PC02                      Several machines"
+    Write-Host "    .\SuspendBitlocker.ps1 -ComputerList C:\IT\computers.txt            A list in a file"
     Write-Host ""
-
-    Write-Host "PARAMETERS:" -ForegroundColor Yellow
-    Write-Host "  -ComputerName <string>" -ForegroundColor Green
-    Write-Host "      The hostname or IP address of the target computer."
-    Write-Host "      Default: Local computer"
+    Write-Host "  OPTIONS:" -ForegroundColor Yellow
+    Write-Host "    -RebootCount <1-15>      Reboots before protection comes back (default: 1)"
+    Write-Host "    -AllDrives               Also suspend drives other than the Windows drive."
+    Write-Host "                             They stay suspended until you resume them"
+    Write-Host "    -WhatIf                  Show what would happen without changing anything"
+    Write-Host "    -DelaySeconds <seconds>  Wait before starting, up to 24 hours"
+    Write-Host "    -EnableLogging           Write a log file"
+    Write-Host "    -LogPath <folder>        Folder for the log (default: Documents)"
+    Write-Host "    -Help                    Show this help"
     Write-Host ""
-    Write-Host "  -ComputerList <string[]>" -ForegroundColor Green
-    Write-Host "      An array of computer names or a file path containing computer names"
-    Write-Host "      (one per line). Mutually exclusive with -ComputerName."
-    Write-Host ""
-    Write-Host "  -RebootCount <int>" -ForegroundColor Green
-    Write-Host "      The number of reboots to suspend BitLocker protection for."
-    Write-Host "      Valid range: 1-15"
-    Write-Host "      Default: 1"
-    Write-Host ""
-    Write-Host "  -DelaySeconds <int>" -ForegroundColor Green
-    Write-Host "      Optional delay (in seconds) before suspending BitLocker."
-    Write-Host "      Valid range: 0-86400 (up to 24 hours)"
-    Write-Host "      Default: 0 (no delay)"
-    Write-Host ""
-    Write-Host "  -EnableLogging" -ForegroundColor Green
-    Write-Host "      Enables detailed logging to file. Without this flag, only brief"
-    Write-Host "      console messages are shown."
-    Write-Host ""
-    Write-Host "  -LogPath <string>" -ForegroundColor Green
-    Write-Host "      The path where the log file will be saved."
-    Write-Host "      Default: User's Documents folder"
-    Write-Host ""
-    Write-Host "  -Help" -ForegroundColor Green
-    Write-Host "      Displays this help message."
-    Write-Host ""
-
-    Write-Host "EXAMPLES:" -ForegroundColor Yellow
-    Write-Host "  Example 1: Display help" -ForegroundColor Cyan
-    Write-Host "    .\SuspendBitlocker.ps1"
-    Write-Host "    .\SuspendBitlocker.ps1 -Help"
-    Write-Host ""
-    Write-Host "  Example 2: Suspend BitLocker on local computer" -ForegroundColor Cyan
-    Write-Host "    .\SuspendBitlocker.ps1 -RebootCount 2"
-    Write-Host ""
-    Write-Host "  Example 3: Suspend BitLocker on a remote computer" -ForegroundColor Cyan
-    Write-Host "    .\SuspendBitlocker.ps1 -ComputerName ""SERVER01"" -RebootCount 1"
-    Write-Host ""
-    Write-Host "  Example 4: Suspend BitLocker on multiple computers" -ForegroundColor Cyan
-    Write-Host "    .\SuspendBitlocker.ps1 -ComputerList ""PC01"",""PC02"",""PC03"" -RebootCount 2"
-    Write-Host ""
-    Write-Host "  Example 5: Suspend BitLocker from a file list" -ForegroundColor Cyan
-    Write-Host "    .\SuspendBitlocker.ps1 -ComputerList ""C:\computers.txt"" -RebootCount 1"
-    Write-Host ""
-    Write-Host "  Example 6: Suspend BitLocker with a delay" -ForegroundColor Cyan
-    Write-Host "    .\SuspendBitlocker.ps1 -ComputerName ""SERVER01"" -DelaySeconds 300"
-    Write-Host ""
-
-    Write-Host "VALIDATION CHECKS:" -ForegroundColor Yellow
-    Write-Host "  The script performs the following checks before suspending BitLocker:"
-    Write-Host "    1. Administrator privileges"
-    Write-Host "    2. Hostname validation (DNS resolution)"
-    Write-Host "    3. Network connectivity (ping test)"
-    Write-Host "    4. Remote PowerShell connection (WinRM)"
-    Write-Host "    5. BitLocker capability"
-    Write-Host "    6. Pending reboot detection (warning only)"
-    Write-Host ""
-
-    Write-Host "NOTES:" -ForegroundColor Yellow
-    Write-Host "  - Requires PowerShell 4.0 or higher (Windows PowerShell or PowerShell 7+ on Windows)"
-    Write-Host "  - This script must be run with administrator privileges"
-    Write-Host "  - Remote computers require PowerShell remoting (WinRM) to be enabled"
-    Write-Host "  - Brief console messages by default; use -EnableLogging for detailed file logs"
-    Write-Host "  - Log files saved to Documents folder (customize with -LogPath)"
-    Write-Host "  - Use Ctrl+C to cancel during the delay countdown"
-    Write-Host ""
-    Write-Host "================================================================================" -ForegroundColor Cyan
+    Write-Host "  EXIT CODES:" -ForegroundColor Yellow
+    Write-Host "    0  Every machine is suspended, or had nothing to suspend"
+    Write-Host "    1  At least one machine failed, or the script could not start"
     Write-Host ""
 }
 
-function Write-Log {
-    <#
-    .SYNOPSIS
-        Writes a message to the log file and console.
-    #>
+# Shows a message and writes it to the log. -LogOnly keeps it off the screen.
+function Write-Message {
     param(
-        [Parameter(Mandatory=$true)]
         [string]$Message,
-
-        [Parameter(Mandatory=$false)]
-        [ValidateSet('Info','Warning','Error','Success')]
+        [ValidateSet('Info', 'Warning', 'Error', 'Success')]
         [string]$Level = 'Info',
-
-        [Parameter(Mandatory=$false)]
-        [switch]$Silent
+        [switch]$LogOnly
     )
 
-    # Write to log file if logging is enabled
-    if ($script:EnableLogging) {
-        $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-        $logMessage = "[$timestamp] [$Level] $Message"
-        Add-Content -Path $script:LogFile -Value $logMessage
+    if ($script:LogFile) {
+        $line = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] [$Level] $Message"
+        # The log is still wanted during -WhatIf
+        Add-Content -LiteralPath $script:LogFile -Value $line -WhatIf:$false -Confirm:$false
     }
-
-    # Write to console with brief format (unless Silent)
-    if (-not $Silent) {
-        switch ($Level) {
-            'Info'    { Write-Host $Message -ForegroundColor White }
-            'Warning' { Write-Host $Message -ForegroundColor Yellow }
-            'Error'   { Write-Host $Message -ForegroundColor Red }
-            'Success' { Write-Host $Message -ForegroundColor Green }
-        }
+    if (-not $LogOnly) {
+        $color = @{ Info = 'White'; Warning = 'Yellow'; Error = 'Red'; Success = 'Green' }[$Level]
+        Write-Host $Message -ForegroundColor $color
     }
 }
 
 function Test-Administrator {
-    <#
-    .SYNOPSIS
-        Checks if the current user has administrator privileges.
-    #>
-    $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $principal = New-Object Security.Principal.WindowsPrincipal($currentUser)
+    $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-function Test-HostnameValid {
-    <#
-    .SYNOPSIS
-        Validates that the hostname is reachable.
-    #>
-    param(
-        [Parameter(Mandatory=$true)]
-        [string]$Hostname
-    )
+function Test-IsLocal {
+    param([string]$Computer)
 
-    Write-Log "Validating hostname: $Hostname" -Level Info -Silent
-
-    # Check if hostname resolves
-    try {
-        $null = [System.Net.Dns]::GetHostEntry($Hostname)
-        Write-Log "Hostname '$Hostname' is valid and reachable" -Level Success -Silent
-        return $true
-    }
-    catch {
-        Write-Log "Hostname '$Hostname' could not be resolved: $($_.Exception.Message)" -Level Error -Silent
-        return $false
-    }
+    return $Computer -in 'localhost', '.', '127.0.0.1', '::1', $env:COMPUTERNAME -or $Computer -like "$env:COMPUTERNAME.*"
 }
 
-function Test-Connectivity {
-    <#
-    .SYNOPSIS
-        Tests network connectivity to the target computer using ping.
-    #>
-    param(
-        [Parameter(Mandatory=$true)]
-        [string]$Computer
-    )
+# Runs a script block on the target, directly when that is this machine
+function Invoke-OnTarget {
+    param([string]$Computer, [scriptblock]$ScriptBlock, [object[]]$ArgumentList)
 
-    # Skip check for local computer
-    if ($Computer -eq $env:COMPUTERNAME) {
-        return $true
+    if (Test-IsLocal $Computer) {
+        return & $ScriptBlock @ArgumentList
     }
-
-    Write-Log "Testing network connectivity to $Computer" -Level Info -Silent
-
-    try {
-        $pingResult = Test-Connection -ComputerName $Computer -Count 2 -Quiet -ErrorAction Stop
-
-        if ($pingResult) {
-            Write-Log "Network connectivity to $Computer confirmed" -Level Success -Silent
-            return $true
-        }
-        else {
-            Write-Log "Cannot ping $Computer - host may be offline or blocking ICMP" -Level Error -Silent
-            return $false
-        }
-    }
-    catch {
-        Write-Log "Network connectivity test to $Computer failed: $($_.Exception.Message)" -Level Error -Silent
-        return $false
-    }
+    return Invoke-Command -ComputerName $Computer -ScriptBlock $ScriptBlock -ArgumentList $ArgumentList -ErrorAction Stop
 }
 
-function Test-BitLockerCapability {
-    <#
-    .SYNOPSIS
-        Checks if BitLocker is available on the target system.
-    #>
-    param(
-        [Parameter(Mandatory=$true)]
-        [string]$Computer
-    )
+# Returns why the machine can't be used, or nothing when it can
+function Get-ConnectionProblem {
+    param([string]$Computer)
 
-    Write-Log "Checking BitLocker capability on $Computer" -Level Info -Silent
+    if (Test-IsLocal $Computer) { return }
 
     try {
-        if ($Computer -eq $env:COMPUTERNAME) {
-            $null = Get-BitLockerVolume -ErrorAction Stop
-        }
-        else {
-            $null = Invoke-Command -ComputerName $Computer -ScriptBlock {
-                Get-BitLockerVolume
-            } -ErrorAction Stop
-        }
-
-        Write-Log "BitLocker is available on $Computer" -Level Success -Silent
-        return $true
+        $null = [System.Net.Dns]::GetHostAddresses($Computer)
     }
     catch {
-        Write-Log "BitLocker is not available on $Computer`: $($_.Exception.Message)" -Level Error -Silent
-        return $false
-    }
-}
-
-function Test-RemoteConnection {
-    <#
-    .SYNOPSIS
-        Tests if remote PowerShell connection is available for remote computers.
-    #>
-    param(
-        [Parameter(Mandatory=$true)]
-        [string]$Computer
-    )
-
-    # Skip check for local computer
-    if ($Computer -eq $env:COMPUTERNAME) {
-        return $true
+        return "The name could not be found: $($_.Exception.Message)"
     }
 
-    Write-Log "Testing remote connection to $Computer" -Level Info -Silent
+    try {
+        $answered = Test-Connection -ComputerName $Computer -Count 2 -Quiet -ErrorAction Stop
+    }
+    catch {
+        return "The ping failed: $($_.Exception.Message)"
+    }
+    if (-not $answered) { return "No answer to a ping. The machine may be off, or its firewall may block ping" }
 
     try {
         $null = Test-WSMan -ComputerName $Computer -ErrorAction Stop
-        Write-Log "Remote connection to $Computer is available" -Level Success -Silent
-        return $true
     }
     catch {
-        Write-Log "Remote connection to $Computer failed: $($_.Exception.Message)" -Level Error -Silent
-        Write-Log "Ensure WinRM is enabled on the remote computer" -Level Warning -Silent
-        return $false
+        return "WinRM is not available: $($_.Exception.Message)"
     }
 }
 
-function Test-PendingReboot {
-    <#
-    .SYNOPSIS
-        Checks if the system has a pending reboot.
-    #>
-    param(
-        [Parameter(Mandatory=$true)]
-        [string]$Computer
-    )
+# Returns the computer names to work on, or throws with what is wrong with the list
+function Resolve-ComputerList {
+    param([string[]]$List)
 
-    Write-Log "Checking for pending reboot on $Computer" -Level Info -Silent
+    $names = $List
+    if ($List.Count -eq 1) {
+        if (Test-Path -LiteralPath $List[0] -PathType Leaf) {
+            $names = @(Get-Content -LiteralPath $List[0] -ErrorAction Stop)
+        }
+        elseif ($List[0] -match '[\\/]|\.(txt|csv)$') {
+            throw "List file not found: $($List[0])"
+        }
+    }
 
+    $seen = @{}
+    $result = foreach ($name in $names) {
+        $name = "$name".Trim()
+        if ($name -and -not $seen.ContainsKey($name)) {
+            $seen[$name] = $true
+            $name
+        }
+    }
+    if (-not $result) { throw "The list has no computer names in it" }
+    return $result
+}
+
+# Suspends BitLocker on one machine. Returns 'Suspended', 'Nothing' or 'Failed'.
+function Suspend-Machine {
+    param([string]$Computer, [int]$Reboots, [bool]$IncludeData)
+
+    $problem = Get-ConnectionProblem $Computer
+    if ($problem) {
+        Write-Message "  FAILED: $problem" -Level Error
+        return 'Failed'
+    }
+
+    # Read on the target, so the values arrive as plain text
+    $readDrives = {
+        Get-BitLockerVolume -ErrorAction Stop | ForEach-Object {
+            [PSCustomObject]@{
+                MountPoint = "$($_.MountPoint)"
+                IsWindows  = "$($_.VolumeType)" -eq 'OperatingSystem'
+                Protection = "$($_.ProtectionStatus)"
+                Encrypted  = "$($_.VolumeStatus)" -ne 'FullyDecrypted'
+                Locked     = "$($_.LockStatus)" -eq 'Locked'
+            }
+        }
+    }
     try {
-        if ($Computer -eq $env:COMPUTERNAME) {
-            $cbsReboot = Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending"
-            $wuReboot = Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired"
-        }
-        else {
-            $cbsReboot = Invoke-Command -ComputerName $Computer -ScriptBlock {
-                Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending"
-            } -ErrorAction Stop
-            $wuReboot = Invoke-Command -ComputerName $Computer -ScriptBlock {
-                Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired"
-            } -ErrorAction Stop
-        }
+        $drives = @(Invoke-OnTarget $Computer $readDrives)
+    }
+    catch {
+        Write-Message "  FAILED: BitLocker could not be read: $($_.Exception.Message)" -Level Error
+        return 'Failed'
+    }
 
-        if ($cbsReboot -or $wuReboot) {
-            Write-Log "Pending reboot detected on $Computer" -Level Warning -Silent
-            return $true
-        }
-        else {
-            Write-Log "No pending reboot on $Computer" -Level Info -Silent
-            return $false
+    $checkReboot = {
+        (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or
+        (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')
+    }
+    try {
+        if (Invoke-OnTarget $Computer $checkReboot) {
+            Write-Message "  WARNING: Windows is waiting for a reboot, which uses up one of the $Reboots" -Level Warning
         }
     }
     catch {
-        Write-Log "Could not check pending reboot status: $($_.Exception.Message)" -Level Warning -Silent
-        return $false
+        Write-Message "  Pending reboot check failed: $($_.Exception.Message)" -Level Warning -LogOnly
     }
-}
 
-function Suspend-BitLockerProtection {
-    <#
-    .SYNOPSIS
-        Suspends BitLocker protection for the specified number of reboots.
-    #>
-    param(
-        [Parameter(Mandatory=$true)]
-        [string]$Computer,
+    # Windows can only count reboots for its own drive, so other drives are resumed by hand
+    $suspendDrive = {
+        param($MountPoint, $RebootCount)
+        $options = @{ MountPoint = $MountPoint; ErrorAction = 'Stop' }
+        if ($RebootCount -gt 0) { $options.RebootCount = $RebootCount }
+        $null = Suspend-BitLocker @options
+        "$((Get-BitLockerVolume -MountPoint $MountPoint -ErrorAction Stop).ProtectionStatus)"
+    }
 
-        [Parameter(Mandatory=$true)]
-        [int]$Reboots
-    )
+    $suspended = 0
+    $failed = 0
+    foreach ($drive in $drives) {
+        $name = $drive.MountPoint
 
-    Write-Log "Attempting to suspend BitLocker on $Computer for $Reboots reboot(s)" -Level Info -Silent
-
-    try {
-        # Get BitLocker volumes
-        if ($Computer -eq $env:COMPUTERNAME) {
-            $volumes = Get-BitLockerVolume -ErrorAction Stop
+        if (-not $drive.IsWindows -and -not $IncludeData) {
+            if ($drive.Protection -eq 'On') {
+                Write-Message "  $name left protected (use -AllDrives to include it)"
+            }
+            continue
         }
-        else {
-            $volumes = Invoke-Command -ComputerName $Computer -ScriptBlock {
-                Get-BitLockerVolume
-            } -ErrorAction Stop
+        if ($drive.Locked) {
+            Write-Message "  $name FAILED: the drive is locked" -Level Error
+            $failed++
+            continue
         }
-
-        $suspended = $false
-
-        foreach ($volume in $volumes) {
-            if ($volume.ProtectionStatus -eq 'On') {
-                Write-Log "Processing volume: $($volume.MountPoint)" -Level Info -Silent
-
-                if ($Computer -eq $env:COMPUTERNAME) {
-                    Suspend-BitLocker -MountPoint $volume.MountPoint -RebootCount $Reboots -ErrorAction Stop
-                }
-                else {
-                    Invoke-Command -ComputerName $Computer -ScriptBlock {
-                        param($mountPoint, $rebootCount)
-                        Suspend-BitLocker -MountPoint $mountPoint -RebootCount $rebootCount
-                    } -ArgumentList $volume.MountPoint, $Reboots -ErrorAction Stop
-                }
-
-                Write-Log "Successfully suspended BitLocker on volume $($volume.MountPoint) for $Reboots reboot(s)" -Level Success -Silent
-                $suspended = $true
+        if ($drive.Protection -ne 'On') {
+            if ($drive.Encrypted) {
+                Write-Message "  $name is already suspended. Its reboot count was not changed" -Level Warning
             }
             else {
-                Write-Log "BitLocker is not active on volume $($volume.MountPoint), skipping" -Level Warning -Silent
+                Write-Message "  $name does not use BitLocker"
             }
+            continue
         }
 
-        if (-not $suspended) {
-            Write-Log "No active BitLocker volumes found to suspend" -Level Warning -Silent
-            return $false
+        $count = 0
+        $until = 'until you resume it'
+        if ($drive.IsWindows) {
+            $count = $Reboots
+            $until = "for $Reboots reboot(s)"
         }
+        if (-not $PSCmdlet.ShouldProcess("$Computer $name", "Suspend BitLocker $until")) { continue }
 
-        return $true
+        try {
+            $status = @(Invoke-OnTarget $Computer $suspendDrive @($name, $count))[-1]
+            if ($status -ne 'Off') { throw "protection is still on" }
+            Write-Message "  $name suspended $until" -Level Success
+            $suspended++
+        }
+        catch {
+            Write-Message "  $name FAILED: $($_.Exception.Message)" -Level Error
+            $failed++
+        }
     }
-    catch {
-        Write-Log "Failed to suspend BitLocker: $($_.Exception.Message)" -Level Error -Silent
-        return $false
-    }
+
+    if ($failed) { return 'Failed' }
+    if ($suspended) { return 'Suspended' }
+    if (-not $WhatIfPreference) { Write-Message "  Nothing to suspend" -Level Warning }
+    return 'Nothing'
 }
 
-# ============================================================================
-# Main
-# ============================================================================
+#endregion
 
-# Show help if no parameters provided or -Help specified
-if ($PSBoundParameters.Count -eq 0 -or $Help) {
+#region Main
+
+if ($Help -or $PSBoundParameters.Count -eq 0) {
     Show-Help
     exit 0
 }
 
-# Check PowerShell version compatibility
-$requiredVersion = [Version]"4.0"
-$currentVersion = $PSVersionTable.PSVersion
-
-if ($currentVersion -lt $requiredVersion) {
-    Write-Host "ERROR: This script requires PowerShell version $requiredVersion or higher." -ForegroundColor Red
-    Write-Host "Current version: $currentVersion" -ForegroundColor Red
-    Write-Host "Please upgrade PowerShell to continue." -ForegroundColor Yellow
+# $IsWindows only exists in PowerShell 6 and later
+if ($PSVersionTable.PSVersion.Major -ge 6 -and -not $IsWindows) {
+    Write-Message "ERROR: BitLocker is only available on Windows" -Level Error
     exit 1
 }
 
-# Check if running on Windows (BitLocker is Windows-only)
-# The $IsWindows variable only exists in PowerShell Core 6+
-if ($PSVersionTable.PSVersion.Major -ge 6 -and (Get-Variable -Name IsWindows -ErrorAction SilentlyContinue)) {
-    if (-not $IsWindows) {
-        Write-Host "ERROR: This script requires Windows operating system." -ForegroundColor Red
-        Write-Host "BitLocker is only available on Windows." -ForegroundColor Yellow
+if (-not (Test-Administrator)) {
+    Write-Message "ERROR: Run PowerShell as administrator and try again" -Level Error
+    exit 1
+}
+
+if ($EnableLogging) {
+    if (-not (Test-Path -LiteralPath $LogPath -PathType Container)) {
+        Write-Message "ERROR: Log folder not found: $LogPath" -Level Error
         exit 1
     }
+    $script:LogFile = Join-Path $LogPath "SuspendBitlocker_$(Get-Date -Format 'yyyyMMdd_HHmmss').log"
+    Write-Message "Log file: $script:LogFile"
 }
 
-# Set script-level logging flag
-$script:EnableLogging = $EnableLogging
-
-# Initialize logging if enabled
-if ($EnableLogging) {
-    $script:LogFile = Join-Path -Path $LogPath -ChildPath "SuspendBitlocker_$(Get-Date -Format 'yyyyMMdd_HHmmss').log"
-    Write-Host "Logging enabled: $($script:LogFile)" -ForegroundColor Cyan
-    Write-Log "========================================" -Level Info -Silent
-    Write-Log "BitLocker Suspension Script Started" -Level Info -Silent
-    Write-Log "========================================" -Level Info -Silent
+try {
+    if ($PSCmdlet.ParameterSetName -eq 'Multiple') { $computers = @(Resolve-ComputerList $ComputerList) }
+    else { $computers = @(Resolve-ComputerList @($ComputerName, '')) }
 }
-
-Write-Host "BitLocker Suspension Script" -ForegroundColor Cyan
-
-# Check if user is administrator
-if (-not (Test-Administrator)) {
-    Write-Log "This script must be run with administrator privileges" -Level Error
+catch {
+    Write-Message "ERROR: $($_.Exception.Message)" -Level Error
     exit 1
 }
 
-Write-Log "Administrator check: OK" -Level Success
+Write-Message "Machines: $($computers.Count) | Reboots: $RebootCount | All drives: $([bool]$AllDrives)"
 
-# Build list of computers to process
-$computersToProcess = @()
-
-if ($PSCmdlet.ParameterSetName -eq 'Multiple') {
-    # Check if ComputerList is a file path
-    if ($ComputerList.Count -eq 1 -and (Test-Path $ComputerList[0] -PathType Leaf)) {
-        Write-Log "Loading computer list from file..." -Level Info
-        try {
-            $computersToProcess = Get-Content -Path $ComputerList[0] | Where-Object { $_.Trim() -ne '' }
-            Write-Log "Loaded $($computersToProcess.Count) computer(s)" -Level Success
-        }
-        catch {
-            Write-Log "Failed to read computer list: $($_.Exception.Message)" -Level Error
-            exit 1
-        }
-    }
-    else {
-        $computersToProcess = $ComputerList
-        Write-Log "Processing $($computersToProcess.Count) computer(s)" -Level Info
-    }
-}
-else {
-    $computersToProcess = @($ComputerName)
-    Write-Log "Target: $ComputerName | Reboots: $RebootCount" -Level Info
-}
-
-# Apply delay if specified
-if ($DelaySeconds -gt 0) {
-    Write-Log "Waiting $DelaySeconds seconds..." -Level Warning
-    $endTime = (Get-Date).AddSeconds($DelaySeconds)
-
-    while ((Get-Date) -lt $endTime) {
-        $remaining = [math]::Round(($endTime - (Get-Date)).TotalSeconds)
-        Write-Progress -Activity "Waiting before BitLocker suspension" -Status "$remaining seconds remaining" -PercentComplete ((($DelaySeconds - $remaining) / $DelaySeconds) * 100)
+if ($DelaySeconds -gt 0 -and -not $WhatIfPreference) {
+    Write-Message "Waiting $DelaySeconds seconds. Press Ctrl+C to cancel" -Level Warning
+    $start = Get-Date
+    while (($elapsed = ((Get-Date) - $start).TotalSeconds) -lt $DelaySeconds) {
+        $left = [math]::Ceiling($DelaySeconds - $elapsed)
+        Write-Progress -Activity "Waiting before suspending BitLocker" -Status "$left seconds left" -PercentComplete ($elapsed / $DelaySeconds * 100)
         Start-Sleep -Seconds 1
     }
-    Write-Progress -Activity "Waiting before BitLocker suspension" -Completed
-    Write-Log "Delay complete" -Level Success
+    Write-Progress -Activity "Waiting before suspending BitLocker" -Completed
 }
 
-# Track results
-$successCount = 0
-$failureCount = 0
-$results = @()
-
-# Process each computer
-foreach ($computer in $computersToProcess) {
-    $computer = $computer.Trim()
-
-    if ([string]::IsNullOrWhiteSpace($computer)) {
-        continue
-    }
-
-    Write-Log "Processing: $computer" -Level Info
-
-    # Check to make sure the hostname is valid
-    if (-not (Test-HostnameValid -Hostname $computer)) {
-        Write-Log "  FAILED: Invalid hostname" -Level Error
-        $failureCount++
-        $results += [PSCustomObject]@{
-            ComputerName = $computer
-            Status = "Failed"
-            Reason = "Invalid hostname"
-        }
-        continue
-    }
-
-    # Test network connectivity
-    if (-not (Test-Connectivity -Computer $computer)) {
-        Write-Log "  FAILED: No network connectivity" -Level Error
-        $failureCount++
-        $results += [PSCustomObject]@{
-            ComputerName = $computer
-            Status = "Failed"
-            Reason = "Network connectivity failed"
-        }
-        continue
-    }
-
-    # Check remote connection for non-local computers
-    if (-not (Test-RemoteConnection -Computer $computer)) {
-        Write-Log "  FAILED: Remote connection unavailable" -Level Error
-        $failureCount++
-        $results += [PSCustomObject]@{
-            ComputerName = $computer
-            Status = "Failed"
-            Reason = "Remote connection unavailable"
-        }
-        continue
-    }
-
-    # Check BitLocker capability
-    if (-not (Test-BitLockerCapability -Computer $computer)) {
-        Write-Log "  FAILED: BitLocker not available" -Level Error
-        $failureCount++
-        $results += [PSCustomObject]@{
-            ComputerName = $computer
-            Status = "Failed"
-            Reason = "BitLocker not available"
-        }
-        continue
-    }
-
-    # Check for pending reboot (warning only, does not block)
-    $pendingReboot = Test-PendingReboot -Computer $computer
-    if ($pendingReboot) {
-        Write-Log "  WARNING: Pending reboot detected" -Level Warning
-    }
-
-    # Disable BitLocker (for a given number of reboots)
-    $result = Suspend-BitLockerProtection -Computer $computer -Reboots $RebootCount
-
-    if ($result) {
-        Write-Log "  SUCCESS: BitLocker suspended for $RebootCount reboot(s)" -Level Success
-        $successCount++
-        $results += [PSCustomObject]@{
-            ComputerName = $computer
-            Status = "Success"
-            Reason = "BitLocker suspended for $RebootCount reboot(s)"
-        }
-    }
-    else {
-        Write-Log "  FAILED: Could not suspend BitLocker" -Level Error
-        $failureCount++
-        $results += [PSCustomObject]@{
-            ComputerName = $computer
-            Status = "Failed"
-            Reason = "BitLocker suspension failed or no action taken"
-        }
-    }
+$counts = @{ Suspended = 0; Nothing = 0; Failed = 0 }
+foreach ($computer in $computers) {
+    Write-Message ""
+    Write-Message $computer
+    $counts[(Suspend-Machine -Computer $computer -Reboots $RebootCount -IncludeData $AllDrives)]++
 }
 
-# Write summary
-Write-Host ""
-Write-Log "Summary: $successCount succeeded, $failureCount failed" -Level $(if ($failureCount -gt 0) { "Warning" } else { "Success" })
-
-# Exit with appropriate code
-if ($failureCount -gt 0) {
-    exit 1
+Write-Message ""
+if ($WhatIfPreference) {
+    Write-Message "Preview only. Nothing was changed" -Level Warning
 }
 else {
-    exit 0
+    $level = 'Success'
+    if ($counts.Failed) { $level = 'Error' }
+    Write-Message "Summary: $($counts.Suspended) suspended, $($counts.Nothing) with nothing to suspend, $($counts.Failed) failed" -Level $level
 }
+
+if ($counts.Failed) { exit 1 }
+exit 0
+
+#endregion

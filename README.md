@@ -5,6 +5,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/PowerShell-4.0%2B-47319a?labelColor=2b3034" alt="Requires PowerShell 4.0 or later">
   <img src="https://img.shields.io/badge/runs-locally%20or%20remotely-47319a?labelColor=2b3034" alt="Runs locally or remotely">
+  <a href="https://github.com/Slade-Bennett/SuspendBitlocker/actions/workflows/tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/Slade-Bennett/SuspendBitlocker/tests.yml?branch=main&label=tests&labelColor=2b3034" alt="Tests status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/Slade-Bennett/SuspendBitlocker?labelColor=2b3034&color=47319a" alt="License"></a>
 </p>
 
@@ -50,7 +51,7 @@ The script connects as the account you are signed in with. Use computer names in
 .\SuspendBitlocker.ps1 -RebootCount 2                               # this machine
 .\SuspendBitlocker.ps1 -ComputerName PC01                           # one remote machine
 .\SuspendBitlocker.ps1 -ComputerList PC01,PC02,PC03 -RebootCount 2  # several machines
-.\SuspendBitlocker.ps1 -ComputerList C:\IT\computers.txt            # a list in a file
+.\SuspendBitlocker.ps1 -ComputerList C:\IT\computers.txt -WhatIf    # a list in a file, changing nothing
 ```
 
 | Option | What it does | Default |
@@ -58,12 +59,14 @@ The script connects as the account you are signed in with. Use computer names in
 | `-ComputerName <name>` | The machine to suspend BitLocker on | This machine |
 | `-ComputerList <names or file>` | Several names, or the path to a text file | |
 | `-RebootCount <1-15>` | Reboots before protection comes back | `1` |
+| `-AllDrives` | Also suspends drives other than the Windows drive | Off |
+| `-WhatIf` | Checks each machine and shows what it would suspend, without changing anything | Off |
 | `-DelaySeconds <0-86400>` | Waits before it starts, up to 24 hours. Press Ctrl+C to cancel | `0` |
 | `-EnableLogging` | Writes a [log file](#logging) | Off |
 | `-LogPath <folder>` | Where the log goes. The folder has to exist | Documents |
 | `-Help` | Shows the help | |
 
-A list file has one name per line. Empty lines are skipped:
+A list file has one name per line. Empty lines and repeated names are skipped:
 
 ```text
 PC01
@@ -81,18 +84,18 @@ For each machine, one at a time:
 | **Connect** | Pings the machine and tests WinRM. Skipped for this machine |
 | **Check BitLocker** | Makes sure the BitLocker commands work |
 | **Check for a pending reboot** | Shows a warning if Windows is already waiting to restart, then continues |
-| **Suspend** | Suspends every drive that has protection turned on |
+| **Suspend** | Suspends the Windows drive, then confirms that protection is off |
 
-If a check fails, the machine is counted as failed and the script moves on to the next one. It never restarts a machine.
+If a check fails, or any drive can't be suspended, the machine is counted as failed and the script moves on to the next one. A machine with nothing to suspend is not a failure. The script never restarts a machine.
 
 > [!IMPORTANT]
-> The reboot count only applies to the Windows drive. Other BitLocker drives are suspended too, but they may stay that way until you [resume them yourself](#turning-protection-back-on).
+> The reboot count only works for the Windows drive. Drives that you suspend with `-AllDrives` stay that way until you [resume them yourself](#turning-protection-back-on).
 
 A pending reboot uses up one of your reboots, so restart the machine first or add one to the count.
 
 ## Checking the result
 
-A machine with several drives can be reported as a success even if one of them failed, so check the drives themselves:
+The script confirms each drive it suspends. To look for yourself:
 
 ```powershell
 Get-BitLockerVolume | Select-Object MountPoint, VolumeType, ProtectionStatus
@@ -108,7 +111,7 @@ A suspended drive shows `Off`. So does a drive that never used BitLocker.
 
 ## Turning protection back on
 
-The Windows drive turns protection back on by itself after the last reboot. To do it sooner, or for any other drive, run this for each one:
+The Windows drive turns protection back on by itself after the last reboot. To do it sooner, or for a drive that you suspended with `-AllDrives`, run this for each one:
 
 ```powershell
 Resume-BitLocker -MountPoint "C:"
@@ -116,7 +119,7 @@ Resume-BitLocker -MountPoint "C:"
 
 ## Logging
 
-Without `-EnableLogging`, the script only shows short messages and doesn't save anything. Turn it on to keep a record, or to see why a machine failed:
+Use `-EnableLogging` to keep a record of each machine, each drive and every error:
 
 ```powershell
 .\SuspendBitlocker.ps1 -ComputerList C:\IT\computers.txt -EnableLogging -LogPath C:\Logs
@@ -128,19 +131,19 @@ Each run creates its own file, named `SuspendBitlocker_<date>_<time>.log`.
 
 | Code | Meaning |
 |---|---|
-| `0` | No machine was reported as failed |
+| `0` | Every machine is suspended, or had nothing to suspend |
 | `1` | At least one machine failed, or the script could not start |
 
 ## Troubleshooting
 
-Run it again with `-EnableLogging` first. The log has the full error message, which the screen leaves out.
+The reason is shown under the machine that failed.
 
 <details>
 <summary><b>Invalid hostname</b></summary>
 
 <br>
 
-The name could not be found in DNS. If you used a list file, check its path too. A path that doesn't exist is treated as a computer name.
+The name could not be found in DNS.
 
 </details>
 
@@ -180,9 +183,19 @@ The BitLocker commands are missing, or your account isn't an administrator on th
 
 <br>
 
-This also appears when there was nothing to suspend, because no drive uses BitLocker or all of them are suspended already. [Check the drives](#checking-the-result) to find out which it is.
+Windows refused to suspend a drive, or protection was still on afterwards. With `-AllDrives`, this also happens when a drive is locked. Unlock it first, or leave out `-AllDrives`.
 
 </details>
+
+## Development
+
+The tests use stand-ins for the BitLocker commands and the remote machines, so they change nothing on your machine. Run them on Windows, as administrator, with [Pester 5](https://pester.dev):
+
+```powershell
+Invoke-Pester .\tests
+```
+
+GitHub Actions runs them on every push, in Windows PowerShell 5.1 and PowerShell 7.
 
 ## License
 
